@@ -1,0 +1,13 @@
+# STM32CubeIDE build output
+/Debug/
+/Release/
+
+# STM32CubeIDE workspace metadata
+/.settings/
+
+# Common editor and OS files
+*.bak
+*.tmp
+*~
+.DS_Store
+Thumbs.db
