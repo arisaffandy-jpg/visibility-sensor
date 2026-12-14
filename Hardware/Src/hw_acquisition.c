@@ -50,6 +50,11 @@ void HW_SamplingTimerStart(void)
 {
     __HAL_TIM_SET_COUNTER(&htim8, 0);
     __HAL_TIM_CLEAR_FLAG(&htim8, TIM_FLAG_CC1);
+    /* Align capture start to TIM1 update (PA8 rising edge) for consistent lock-in phase. */
+    __HAL_TIM_CLEAR_FLAG(&htim1, TIM_FLAG_UPDATE);
+    uint32_t waitStart = HAL_GetTick();
+    while (__HAL_TIM_GET_FLAG(&htim1, TIM_FLAG_UPDATE) == RESET && (HAL_GetTick() - waitStart) < 5U) {}
+    __HAL_TIM_CLEAR_FLAG(&htim1, TIM_FLAG_UPDATE);
 
     HAL_TIM_PWM_Start(&htim8, TIM_CHANNEL_1);
 }

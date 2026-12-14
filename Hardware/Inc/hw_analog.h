@@ -3,7 +3,7 @@
 #include "main.h"
 #include <stdint.h>
 
-typedef enum { TIA_1G=0, TIA_10M, TIA_100K } TIA_Gain;
+typedef enum { TIA_22M=0, TIA_220K } TIA_Gain;
 typedef enum {
     AMP_X1=0, AMP_X2, AMP_X5, AMP_X10, AMP_X20, AMP_X50,
     AMP_CODE_110_RESERVED, AMP_X100

@@ -45,17 +45,22 @@ static volatile uint8_t halfReady=0, fullReady=0;
 static volatile uint32_t overruns=0;
 static volatile uint32_t isrPendingFlags=0;
 static uint32_t dmaBuffer[PULSE_DMA_FRAMES];
+static uint16_t probeRx[VS_ADC_N];
+static uint16_t probeTx[VS_ADC_N];
 static float iState=0.0f,qState=0.0f;
-static float dcBase=0.0f, envBase=0.0f, noise=1.0f, envLP=0.0f;
+static float rxOffI=0.0f,rxOffQ=0.0f,txOffI=0.0f,txOffQ=0.0f;
+static float rxOffsetMag=0.0f,txOffsetMag=0.0f;
+static float dcBase=0.0f, envBase=0.0f, noise=1.0f, envLP=0.0f, rawEnvLP=0.0f;
 static uint8_t envelopeInitialized=0;
 static uint32_t sampleCounter=0,eventCounter=0;
 static uint8_t inEvent=0;
 static uint32_t eventStart=0,eventLength=0,eventFlags=0,pendingFlags=0;
-static float eventPeak=0.0f,eventBase=0.0f,eventNoise=0.0f;
+static float eventRawPeak=0.0f,eventPeak=0.0f,eventBase=0.0f,eventNoise=0.0f;
 static float txRefLP=0.0f;
 static uint8_t tiaMeta=0,ampMeta=0;
-static TIA_Gain currentTia=TIA_100K;
+static TIA_Gain currentTia=TIA_220K;
 static AMP_Gain currentAmp=AMP_X1;
+static uint8_t manualGainLocked=0;
 static uint16_t blockClipHigh=0, blockClipLow=0;
 static uint8_t initialized=0;
 
@@ -78,22 +83,47 @@ static bool setDmaMode(uint32_t mode)
 static void resetFilterState(void)
 {
     iState=0.0f; qState=0.0f;
-    dcBase=0.0f; envBase=0.0f; noise=1.0f; envLP=0.0f; txRefLP=0.0f;
+    dcBase=0.0f; envBase=0.0f; noise=1.0f; envLP=0.0f; rawEnvLP=0.0f; txRefLP=0.0f;
     envelopeInitialized=0;
     inEvent=0; eventLength=0; eventFlags=0;
     sampleCounter=0;
 }
 
+static void calibrateDarkOffset(void)
+{
+    rxOffI = 0.0f; rxOffQ = 0.0f; rxOffsetMag = 0.0f;
+    txOffI = 0.0f; txOffQ = 0.0f; txOffsetMag = 0.0f;
+
+    /* Ensure both TX Extinction and RX Backscatter LEDs are OFF before measuring dark lock-in offset. */
+    HW_SetBackscatterLED(0);
+    HW_SetExtinctionLED(0);
+
+    if (HW_CaptureDual(probeRx, probeTx)) {
+        uint8_t h = 0, l = 0;
+        DSP_Clip(probeRx, &h, &l);
+        if (!h) {
+            DSP_LockIn900_IQ(probeRx, &rxOffI, &rxOffQ);
+            rxOffsetMag = sqrtf(rxOffI * rxOffI + rxOffQ * rxOffQ);
+        }
+        DSP_LockIn900_IQ(probeTx, &txOffI, &txOffQ);
+        txOffsetMag = sqrtf(txOffI * txOffI + txOffQ * txOffQ);
+    }
+
+    char msg[112];
+    snprintf(msg, sizeof(msg),
+             "PULSE_CAL,rx_offset=%.4f,tx_offset=%.4f,tia=%u,amp_code=%u\r\n",
+             rxOffsetMag, txOffsetMag, (unsigned)currentTia, (unsigned)currentAmp);
+    tx(msg);
+}
+
 static bool findFallbackGain(TIA_Gain *outTia, AMP_Gain *outAmp)
 {
-    static uint16_t probeRx[VS_ADC_N];
-    static uint16_t probeTx[VS_ADC_N];
-    TIA_Gain selectedTia = TIA_100K;
+    TIA_Gain selectedTia = TIA_220K;
     AMP_Gain selectedAmp = AMP_X1;
     uint8_t tiaFound = 0;
 
     (void)HW_SetAmplifier(AMP_X1);
-    for (uint8_t t = 0; t < 3U; t++) {
+    for (uint8_t t = 0; t < 2U; t++) {
         (void)HW_SetTIA((TIA_Gain)t);
         if (!HW_CaptureDual(probeRx, probeTx)) continue;
         uint8_t h = 0, l = 0;
@@ -136,7 +166,7 @@ static bool nextLowerGain(TIA_Gain *tia, AMP_Gain *amp)
         }
     }
 
-    if (*tia < TIA_100K) {
+    if (*tia < TIA_220K) {
         *tia = (TIA_Gain)((uint8_t)(*tia) + 1U);
         *amp = AMP_X1;
         return true;
@@ -152,6 +182,8 @@ static void emitEvent(uint32_t endIndex,uint32_t flags) {
     e.end_sample=endIndex;
     e.width_samples=eventLength;
     e.width_ms=(float)eventLength*1000.0f/FS_HZ;
+    e.raw_peak=eventRawPeak;
+    e.rx_offset=rxOffsetMag;
     e.peak=eventPeak;
     e.baseline=eventBase;
     e.noise_sigma=eventNoise;
@@ -159,12 +191,12 @@ static void emitEvent(uint32_t endIndex,uint32_t flags) {
     e.amp_gain_code=ampMeta;
     e.tx_reference=txRefLP;
     e.quality_flags=flags;
-    char b[256];
+    char b[320];
     snprintf(b,sizeof(b),
-      "PULSE,id=%lu,start=%lu,end=%lu,width_samples=%lu,width_ms=%.4f,peak=%.4f,baseline=%.4f,noise_sigma=%.4f,tia=%u,amp_code=%u,tx_ref=%.4f,flags=0x%08lX\r\n",
+      "PULSE,id=%lu,start=%lu,end=%lu,width_samples=%lu,width_ms=%.4f,raw_peak=%.4f,rx_offset=%.4f,peak=%.4f,baseline=%.4f,noise_sigma=%.4f,tia=%u,amp_code=%u,tx_ref=%.4f,flags=0x%08lX\r\n",
       (unsigned long)e.event_id,(unsigned long)e.start_sample,
       (unsigned long)e.end_sample,(unsigned long)e.width_samples,e.width_ms,
-      e.peak,e.baseline,e.noise_sigma,e.tia_gain_index,e.amp_gain_code,
+      e.raw_peak,e.rx_offset,e.peak,e.baseline,e.noise_sigma,e.tia_gain_index,e.amp_gain_code,
       e.tx_reference,(unsigned long)e.quality_flags);
     tx(b);
 }
@@ -179,13 +211,28 @@ static void stepDownGainOnClip(TIA_Gain nextTia, AMP_Gain nextAmp)
         emitEvent(sampleCounter, eventFlags | PULSE_Q_GAIN_CHANGED);
     }
 
-    if (nextTia != currentTia) {
+    bool tiaChanged = (nextTia != currentTia);
+    if (tiaChanged) {
+        HW_SetExtinctionLED(0);
         (void)HW_SetTIA(nextTia);
+        (void)HW_SetAmplifier(nextAmp);
+        currentTia = nextTia;
+        currentAmp = nextAmp;
+        calibrateDarkOffset();
+        HW_SetExtinctionLED(1);
+    } else {
+        float oldMul = HW_AmplifierMultiplier(currentAmp);
+        float newMul = HW_AmplifierMultiplier(nextAmp);
+        if (oldMul > 0.0f && newMul > 0.0f) {
+            float ratio = newMul / oldMul;
+            rxOffI *= ratio;
+            rxOffQ *= ratio;
+            rxOffsetMag = sqrtf(rxOffI * rxOffI + rxOffQ * rxOffQ);
+        }
+        (void)HW_SetAmplifier(nextAmp);
+        currentAmp = nextAmp;
     }
-    (void)HW_SetAmplifier(nextAmp);
 
-    currentTia = nextTia;
-    currentAmp = nextAmp;
     PulseMode_SetGainMetadata((uint8_t)currentTia, (uint8_t)currentAmp);
 
     resetFilterState();
@@ -201,7 +248,8 @@ static void stepDownGainOnClip(TIA_Gain nextTia, AMP_Gain nextAmp)
              (unsigned)currentTia, (unsigned)currentAmp);
     tx(msg);
 
-    if (HAL_ADC_Start(&hadc2) != HAL_OK ||
+    if (!setDmaMode(DMA_CIRCULAR) ||
+        HAL_ADC_Start(&hadc2) != HAL_OK ||
         HAL_ADCEx_MultiModeStart_DMA(&hadc1, dmaBuffer, PULSE_DMA_FRAMES) != HAL_OK) {
         (void)HAL_ADC_Stop(&hadc2);
         running = 0;
@@ -214,7 +262,7 @@ static void stepDownGainOnClip(TIA_Gain nextTia, AMP_Gain nextAmp)
 
 static void processOne(uint16_t rx,uint16_t txref)
 {
-    /* 20 samples/cycle, phase restarts only on the known DMA stream start.
+    /* 20 samples/cycle, phase restarts aligned to TIM1 rising edge on stream start.
        The sine/cosine references are coherent with the nominal 900 Hz carrier. */
     float phase=TWO_PI_F*(float)(sampleCounter%SAMPLES_PER_CYCLE)/(float)SAMPLES_PER_CYCLE;
     float x=(float)rx;
@@ -226,7 +274,11 @@ static void processOne(uint16_t rx,uint16_t txref)
     float centered=x-dcBase;
     iState += IIR_ALPHA*(centered*cosf(phase)-iState);
     qState += IIR_ALPHA*(centered*sinf(phase)-qState);
-    float magnitude=2.0f*sqrtf(iState*iState+qState*qState);
+    float rawMagnitude=2.0f*sqrtf(iState*iState+qState*qState);
+    rawEnvLP += 0.20f*(rawMagnitude-rawEnvLP);
+    float iCal=(2.0f*iState)-rxOffI;
+    float qCal=(2.0f*qState)-rxOffQ;
+    float magnitude=sqrtf(iCal*iCal+qCal*qCal);
     envLP += 0.20f*(magnitude-envLP);
 
     uint32_t flags = pendingFlags;
@@ -254,7 +306,7 @@ static void processOne(uint16_t rx,uint16_t txref)
     if(!inEvent) {
         if(envLP>startThreshold) {
             inEvent=1;eventStart=sampleCounter;eventLength=1;
-            eventPeak=envLP;eventBase=envBase;eventNoise=noise;
+            eventRawPeak=rawEnvLP;eventPeak=envLP;eventBase=envBase;eventNoise=noise;
             eventFlags=flags;
             pendingFlags=0;
         }
@@ -262,6 +314,7 @@ static void processOne(uint16_t rx,uint16_t txref)
         eventLength++;
         eventFlags |= flags;
         pendingFlags=0;
+        if(rawEnvLP>eventRawPeak)eventRawPeak=rawEnvLP;
         if(envLP>eventPeak)eventPeak=envLP;
         if(envLP<=stopThreshold && eventLength>=MIN_EVENT_SAMPLES) {
             emitEvent(sampleCounter,eventFlags);
@@ -283,7 +336,7 @@ static bool process(const uint32_t *packed,uint16_t frames)
         processOne(rx,txref);
     }
 
-    if ((uint32_t)(blockClipHigh + blockClipLow) >= CLIP_STEPDOWN_THRESHOLD) {
+    if (!manualGainLocked && (uint32_t)(blockClipHigh + blockClipLow) >= CLIP_STEPDOWN_THRESHOLD) {
         TIA_Gain nextTia = currentTia;
         AMP_Gain nextAmp = currentAmp;
         if (nextLowerGain(&nextTia, &nextAmp)) {
@@ -297,30 +350,44 @@ static bool process(const uint32_t *packed,uint16_t frames)
 void PulseMode_Init(void)
 {
     running=0;halfReady=fullReady=0;eventCounter=0;
+    rxOffI=rxOffQ=txOffI=txOffQ=rxOffsetMag=txOffsetMag=0.0f;
     resetFilterState();
     pendingFlags=0;isrPendingFlags=0;overruns=0;
-    currentTia=TIA_100K;currentAmp=AMP_X1;
+    manualGainLocked=0;
+    currentTia=TIA_220K;currentAmp=AMP_X1;
     tiaMeta=(uint8_t)currentTia;ampMeta=(uint8_t)currentAmp;
     initialized=1;
 }
 
-HAL_StatusTypeDef PulseMode_Start(void)
+static HAL_StatusTypeDef startPulse(bool manualMode, TIA_Gain manualTia, AMP_Gain manualAmp)
 {
     if(!initialized)PulseMode_Init();
     if(running)return HAL_OK;
 
     HW_SamplingTimerStop();
-    /* Ensure Backscatter LED is OFF and Extinction LED is ON (+60 ms driver settle). */
     HW_SetBackscatterLED(0);
-    HW_SetExtinctionLED(1);
+    HW_SetExtinctionLED(0);
 
-    /* Inherit last valid gain from TEST; run fallback sweep only if TEST hasn't succeeded yet. */
-    if (!LegacyV4_GetLastGain(&currentTia, &currentAmp)) {
+    manualGainLocked = manualMode ? 1U : 0U;
+    if (manualMode) {
+        currentTia = manualTia;
+        currentAmp = manualAmp;
+    } else if (!LegacyV4_GetLastGain(&currentTia, &currentAmp)) {
+        /* Inherit last valid gain from TEST; run fallback sweep only if TEST hasn't succeeded yet. */
+        HW_SetExtinctionLED(1);
         (void)findFallbackGain(&currentTia, &currentAmp);
+        HW_SetExtinctionLED(0);
     }
     (void)HW_SetTIA(currentTia);
     (void)HW_SetAmplifier(currentAmp);
     PulseMode_SetGainMetadata((uint8_t)currentTia, (uint8_t)currentAmp);
+
+    /* Calibrate dark lock-in offset with both LEDs OFF before turning on TX Extinction LED. */
+    calibrateDarkOffset();
+
+    /* Now activate TX Extinction LED (+60 ms driver settle) with Backscatter LED OFF. */
+    HW_SetBackscatterLED(0);
+    HW_SetExtinctionLED(1);
 
     /* Switch the ADC1 DMA stream to circular mode for continuous pulse capture. */
     if(!setDmaMode(DMA_CIRCULAR)) {
@@ -345,11 +412,24 @@ HAL_StatusTypeDef PulseMode_Start(void)
     /* Start the timer only after DMA is armed; TIM8 TRGO clocks both ADCs. */
     HW_SamplingTimerStart();
 
-    char msg[96];
-    snprintf(msg,sizeof(msg),"PULSE_MODE=RUNNING,tia=%u,amp_code=%u\r\n",
-             (unsigned)currentTia,(unsigned)currentAmp);
+    char msg[112];
+    snprintf(msg,sizeof(msg),"PULSE_MODE=RUNNING,mode=%s,tia=%u,amp_code=%u\r\n",
+             manualGainLocked?"MANUAL":"AUTO",(unsigned)currentTia,(unsigned)currentAmp);
     tx(msg);
     return HAL_OK;
+}
+
+HAL_StatusTypeDef PulseMode_Start(void)
+{
+    return startPulse(false, TIA_220K, AMP_X1);
+}
+
+HAL_StatusTypeDef PulseMode_StartManual(TIA_Gain tia, AMP_Gain amp)
+{
+    if (tia > TIA_220K || (unsigned)amp >= 8U || amp == AMP_CODE_110_RESERVED) {
+        return HAL_ERROR;
+    }
+    return startPulse(true, tia, amp);
 }
 
 void PulseMode_Stop(void)
@@ -373,10 +453,11 @@ void PulseMode_ProcessFullBuffer(const uint32_t *p,uint16_t n){(void)process(p,n
 
 void PulseMode_PrintStatus(void)
 {
-    char b[192];
-    snprintf(b,sizeof(b),"PULSE_STATUS,running=%u,samples=%lu,events=%lu,overruns=%lu,tia=%u,amp_code=%u,baseline=%.4f,noise=%.4f,envelope=%.4f\r\n",
-      running,(unsigned long)sampleCounter,(unsigned long)eventCounter,
-      (unsigned long)overruns,(unsigned)currentTia,(unsigned)currentAmp,envBase,noise,envLP);
+    char b[256];
+    snprintf(b,sizeof(b),"PULSE_STATUS,running=%u,mode=%s,samples=%lu,events=%lu,overruns=%lu,tia=%u,amp_code=%u,raw_envelope=%.4f,rx_offset=%.4f,envelope=%.4f,baseline=%.4f,noise=%.4f\r\n",
+      running,manualGainLocked?"MANUAL":"AUTO",(unsigned long)sampleCounter,(unsigned long)eventCounter,
+      (unsigned long)overruns,(unsigned)currentTia,(unsigned)currentAmp,
+      rawEnvLP,rxOffsetMag,envLP,envBase,noise);
     tx(b);
 }
 

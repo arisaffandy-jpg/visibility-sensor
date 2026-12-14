@@ -2,7 +2,7 @@
 #include <math.h>
 #define PI_D 3.14159265358979323846
 
-float DSP_Fundamental900(const uint16_t *x)
+void DSP_LockIn900_IQ(const uint16_t *x, float *outI, float *outQ)
 {
     double mean=0,cs=0,sn=0;
     for (unsigned i=0;i<VS_ADC_N;i++) mean += x[i];
@@ -12,9 +12,31 @@ float DSP_Fundamental900(const uint16_t *x)
         double v=(double)x[i]-mean;
         cs += v*cos(p); sn += v*sin(p);
     }
-    return (float)(2.0*sqrt(cs*cs+sn*sn)/VS_ADC_N);
+    if (outI) *outI = (float)(2.0*cs/VS_ADC_N);
+    if (outQ) *outQ = (float)(2.0*sn/VS_ADC_N);
 }
-void DSP_Envelope900(const uint16_t *x,float *env)
+float DSP_Fundamental900(const uint16_t *x)
+{
+    float i=0.0f,q=0.0f;
+    DSP_LockIn900_IQ(x,&i,&q);
+    return sqrtf(i*i+q*q);
+}
+float DSP_Fundamental900_Calibrated(const uint16_t *x, float offI, float offQ)
+{
+    float i=0.0f,q=0.0f;
+    DSP_LockIn900_IQ(x,&i,&q);
+    float di=i-offI, dq=q-offQ;
+    return sqrtf(di*di+dq*dq);
+}
+void DSP_Fundamental900_Pair(const uint16_t *x, float offI, float offQ, float *outRaw, float *outCal)
+{
+    float i=0.0f,q=0.0f;
+    DSP_LockIn900_IQ(x,&i,&q);
+    if (outRaw) *outRaw = sqrtf(i*i+q*q);
+    float di=i-offI, dq=q-offQ;
+    if (outCal) *outCal = sqrtf(di*di+dq*dq);
+}
+void DSP_Envelope900_Calibrated(const uint16_t *x, float offI, float offQ, float *env)
 {
     double dc=0;
     for(unsigned i=0;i<VS_ADC_N;i++) dc += x[i];
@@ -26,8 +48,14 @@ void DSP_Envelope900(const uint16_t *x,float *env)
             double p=2.0*PI_D*n/20.0;
             cs += v*cos(p); sn += v*sin(p);
         }
-        env[c]=(float)(2.0*sqrt(cs*cs+sn*sn)/20.0);
+        float di=(float)(2.0*cs/20.0)-offI;
+        float dq=(float)(2.0*sn/20.0)-offQ;
+        env[c]=sqrtf(di*di+dq*dq);
     }
+}
+void DSP_Envelope900(const uint16_t *x,float *env)
+{
+    DSP_Envelope900_Calibrated(x,0.0f,0.0f,env);
 }
 void DSP_EnvelopeFeatures(const float *e,float *mean,float *rms,float *sd,
  float *peak,float *p2p,float *crest,float *skew,float *kurt,

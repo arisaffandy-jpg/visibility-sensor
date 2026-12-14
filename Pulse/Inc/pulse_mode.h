@@ -1,6 +1,7 @@
 #ifndef PULSE_MODE_H
 #define PULSE_MODE_H
 #include "main.h"
+#include "hw_analog.h"
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -13,6 +14,8 @@ typedef struct {
     uint32_t end_sample;
     uint32_t width_samples;
     float width_ms;
+    float raw_peak;
+    float rx_offset;
     float peak;
     float baseline;
     float noise_sigma;
@@ -32,6 +35,7 @@ enum {
 
 void PulseMode_Init(void);
 HAL_StatusTypeDef PulseMode_Start(void);
+HAL_StatusTypeDef PulseMode_StartManual(TIA_Gain tia, AMP_Gain amp);
 void PulseMode_Stop(void);
 bool PulseMode_IsRunning(void);
 void PulseMode_ProcessHalfBuffer(const uint32_t *packed, uint16_t frames);
